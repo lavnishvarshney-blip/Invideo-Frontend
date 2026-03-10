@@ -1,0 +1,344 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Play, Pause, SkipBack, SkipForward, Volume2, Settings, 
+  Layers, Type, Video, Music, Wand2, Sparkles, Plus, 
+  ChevronRight, CheckCircle2, Loader2, 
+  Scissors, Clock, Download, AlertCircle, FolderOpen
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, doc, setDoc } from 'firebase/firestore';
+
+// ==========================================
+// 1. CONSTANTS (Apna Backend URL Yahan Daalein)
+// ==========================================
+// Vercel par live karne se pehle ise apne Render.com ke URL se badal dein!
+// Example: const BACKEND_URL = "https://vidrush-backend.onrender.com/api/generate";
+const BACKEND_URL = "http://localhost:8000/api/generate";
+
+
+// ==========================================
+// 2. FIREBASE SETUP (Optional: Agar config na ho toh app crash nahi hoga)
+// ==========================================
+const getFirebaseConfig = () => {
+  if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+    try { return JSON.parse(__firebase_config); } catch (e) { return null; }
+  }
+  // Aap apna manual firebase config yahan dal sakte hain future mein
+  return null; 
+};
+const config = getFirebaseConfig();
+const fbApp = config ? initializeApp(config) : null;
+const auth = fbApp ? getAuth(fbApp) : null;
+const db = fbApp ? getFirestore(fbApp) : null;
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'vidrush-clone-id';
+
+
+const GENERATION_STEPS = [
+  "Aapke prompt ko backend par bhej rahe hain...",
+  "AI script aur narrative taiyar kar raha hai...",
+  "AI voiceover generate kar raha hai...",
+  "Premium stock footage dhoondh rahe hain...",
+  "Timeline render karne ka order bhej rahe hain...",
+  "Editor setup ho raha hai..."
+];
+
+const formatTime = (seconds) => {
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${s.toString().padStart(2, '0')}`;
+};
+
+export default function App() {
+  const [view, setView] = useState('prompt'); // 'prompt', 'generating', 'editor', 'error'
+  const [prompt, setPrompt] = useState('');
+  const [project, setProject] = useState(null);
+  const [errorMessage, setErrorMessage] = useState('');
+
+  // Firebase States
+  const [user, setUser] = useState(null);
+  const [savedProjects, setSavedProjects] = useState([]);
+
+  // Editor State
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [activeSceneIndex, setActiveSceneIndex] = useState(0);
+  const videoRef = useRef(null);
+
+  // --- FIREBASE AUTHENTICATION ---
+  useEffect(() => {
+    if (!auth) return;
+    const initAuth = async () => {
+      try {
+        await signInAnonymously(auth);
+      } catch (e) {
+        console.error("Auth Error:", e);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // --- FIRESTORE DATA FETCHING ---
+  useEffect(() => {
+    if (!user || !db) return;
+    const projectsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'projects');
+    const unsubscribe = onSnapshot(projectsRef, (snapshot) => {
+      const projs = [];
+      snapshot.forEach(document => projs.push({ id: document.id, ...document.data() }));
+      setSavedProjects(projs);
+    }, (err) => {
+      console.error("Firestore error:", err);
+    });
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- ENGINE LOGIC (API CALL) ---
+  const handleGenerate = async () => {
+    if (!prompt.trim()) return;
+    
+    setView('generating');
+    setErrorMessage('');
+    
+    try {
+      const response = await fetch(BACKEND_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: prompt })
+      });
+
+      if (!response.ok) {
+        throw new Error(`Server error: ${response.status} - Kya apka Python backend chalu hai?`);
+      }
+
+      const data = await response.json();
+      
+      if (data.status === "success" && data.project_data && data.project_data.scenes) {
+        let currentStartTime = 0;
+        const formattedScenes = data.project_data.scenes.map((scene, index) => {
+          const duration = scene.duration || 5; 
+          const formattedScene = {
+            id: `scene-${index + 1}`,
+            videoUrl: scene.video_url,
+            audioUrl: scene.audio_url,
+            text: scene.narration,
+            duration: duration,
+            startTime: currentStartTime,
+            endTime: currentStartTime + duration,
+            keyword: scene.search_query
+          };
+          currentStartTime += duration;
+          return formattedScene;
+        });
+
+        const newProject = {
+          id: data.render_id || `proj-${Date.now()}`,
+          title: prompt.substring(0, 30) + "...",
+          totalDuration: currentStartTime,
+          scenes: formattedScenes
+        };
+
+        // Save to Firebase
+        if (db && user) {
+          const projectRef = doc(collection(db, 'artifacts', appId, 'users', user.uid, 'projects'), newProject.id);
+          await setDoc(projectRef, newProject);
+        }
+
+        setProject(newProject);
+        setView('editor');
+      } else {
+         throw new Error("Backend ne galat format mein data bheja.");
+      }
+    } catch (error) {
+      console.error("Error:", error);
+      setErrorMessage(error.message);
+      setView('error');
+    }
+  };
+
+  // Playback Loop
+  useEffect(() => {
+    let interval;
+    if (isPlaying && project) {
+      interval = setInterval(() => {
+        setCurrentTime((prev) => {
+          const nextTime = prev + 0.1;
+          if (nextTime >= project.totalDuration) {
+            setIsPlaying(false);
+            return 0; 
+          }
+          return nextTime;
+        });
+      }, 100);
+    }
+    return () => clearInterval(interval);
+  }, [isPlaying, project]);
+
+  // Sync active scene
+  useEffect(() => {
+    if (project && project.scenes && project.scenes.length > 0) {
+      const activeIdx = project.scenes.findIndex(
+        s => currentTime >= s.startTime && currentTime < s.endTime
+      );
+      if (activeIdx !== -1 && activeIdx !== activeSceneIndex) {
+        setActiveSceneIndex(activeIdx);
+      }
+    }
+  }, [currentTime, project, activeSceneIndex]);
+
+  // --- VIEWS ---
+
+  if (view === 'error') {
+     return (
+        <div className="min-h-screen bg-gray-950 flex flex-col items-center justify-center p-4 font-sans text-gray-100">
+           <div className="bg-red-900/20 border border-red-800 p-8 rounded-2xl max-w-lg text-center">
+              <AlertCircle size={48} className="text-red-500 mx-auto mb-4" />
+              <h2 className="text-2xl font-bold mb-2">Connection Error</h2>
+              <p className="text-gray-300 mb-6">{errorMessage}</p>
+              <div className="text-sm text-gray-400 mb-6 bg-black/40 p-4 rounded text-left">
+                <strong>Fix kaise karein:</strong><br/>
+                1. Check karein ki Vercel par deploy karne se pehle aapne <code>BACKEND_URL</code> ko apne Render URL se replace kiya hai.<br/>
+                2. Check karein ki Render par backend successful chal raha hai.
+              </div>
+              <button 
+                onClick={() => setView('prompt')}
+                className="px-6 py-2 bg-white text-black font-semibold rounded-xl hover:bg-gray-200"
+              >
+                Wapas Jayein
+              </button>
+           </div>
+        </div>
+     );
+  }
+
+  if (view === 'prompt') {
+    return (
+      <div className="min-h-screen bg-gray-950 flex flex-col items-center justify-center p-4 font-sans text-gray-100">
+        <div className="max-w-3xl w-full space-y-8 text-center">
+          <div className="space-y-4">
+            <h1 className="text-5xl font-extrabold tracking-tight bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 text-transparent bg-clip-text">
+              Text ko Video mein Badlein
+            </h1>
+            <p className="text-xl text-gray-400">
+              Apna idea likhein, aur hamara AI agents ke zariye script likhega, API se footage layega, aur video edit karega.
+            </p>
+          </div>
+
+          {savedProjects.length > 0 && (
+            <div className="w-full text-left bg-gray-900 border border-gray-800 rounded-xl p-4 mb-6 shadow-xl">
+              <h3 className="text-sm font-semibold text-gray-400 mb-3 flex items-center gap-2">
+                <FolderOpen size={16} className="text-indigo-400" /> Aapke Purane Projects
+              </h3>
+              <div className="flex gap-3 overflow-x-auto pb-2 custom-scrollbar">
+                {savedProjects.map(proj => (
+                  <div 
+                    key={proj.id} 
+                    onClick={() => { setProject(proj); setView('editor'); }}
+                    className="min-w-[160px] max-w-[160px] bg-[#111] p-3 rounded-lg cursor-pointer hover:bg-indigo-900/40 border border-gray-800 hover:border-indigo-500 transition-all shadow-md"
+                  >
+                    <p className="text-sm font-medium text-gray-200 truncate">{proj.title}</p>
+                    <p className="text-[11px] text-gray-500 mt-2 flex items-center gap-1">
+                      <Clock size={10} /> {formatTime(proj.totalDuration)}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="bg-gray-900 border border-gray-800 rounded-2xl p-2 shadow-2xl relative group">
+            <textarea
+              className="w-full h-40 bg-transparent text-gray-100 p-4 text-lg resize-none focus:outline-none placeholder-gray-600"
+              placeholder="Jaise: Taj Mahal ke baare mein 60 second ka YouTube Short banao..."
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+            />
+            <div className="absolute bottom-4 right-4 flex items-center gap-4">
+              <span className="text-sm text-gray-500">
+                {prompt.length} / 500 characters
+              </span>
+              <button
+                onClick={handleGenerate}
+                disabled={!prompt.trim()}
+                className="px-6 py-3 bg-white text-black font-semibold rounded-xl hover:bg-gray-200 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+              >
+                <Sparkles size={18} />
+                Video Banayein
+              </button>
+            </div>
+          </div>
+
+          <div className="flex justify-center gap-8 text-sm text-gray-500">
+            <div className="flex items-center gap-2"><CheckCircle2 size={16} /> OpenAI Script</div>
+            <div className="flex items-center gap-2"><CheckCircle2 size={16} /> Pexels Media API</div>
+            <div className="flex items-center gap-2"><CheckCircle2 size={16} /> ElevenLabs Audio</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (view === 'generating') {
+    return <GenerationScreen />;
+  }
+
+  return (
+    <div className="h-screen bg-[#0a0a0a] text-gray-200 flex flex-col font-sans overflow-hidden">
+      <header className="h-14 border-b border-gray-800 flex items-center justify-between px-4 bg-[#111]">
+        <div className="flex items-center gap-2">
+          <div className="w-8 h-8 rounded bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center">
+            <Video size={16} className="text-white" />
+          </div>
+          <span className="font-semibold text-gray-100">VidRush AI</span>
+        </div>
+        <div className="flex items-center gap-4">
+          <div className="text-sm text-gray-400 bg-gray-900 px-3 py-1 rounded-full border border-gray-800">
+            {project?.title || "Naya Project"}
+          </div>
+          <button className="flex items-center gap-2 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-md transition-colors">
+            <Download size={16} />
+            Export Karein
+          </button>
+        </div>
+      </header>
+
+      <div className="flex-1 flex overflow-hidden">
+        <aside className="w-16 border-r border-gray-800 bg-[#111] flex flex-col items-center py-4 gap-6">
+          <SidebarIcon icon={<Video />} label="Media" active />
+          <SidebarIcon icon={<Type />} label="Text" />
+          <SidebarIcon icon={<Music />} label="Audio" />
+          <SidebarIcon icon={<Layers />} label="Elements" />
+          <div className="flex-1"></div>
+          <SidebarIcon icon={<Settings />} label="Settings" />
+        </aside>
+
+        <div className="flex-1 flex flex-col relative bg-[#050505]">
+          <div className="flex-1 flex items-center justify-center p-8">
+            <div className="relative w-full max-w-4xl aspect-video bg-black rounded-lg shadow-2xl border border-gray-800 overflow-hidden group">
+              {project && project.scenes && project.scenes.length > 0 && (
+                <>
+                  <video 
+                    ref={videoRef}
+                    className="w-full h-full object-cover"
+                    src={project.scenes[activeSceneIndex]?.videoUrl}
+                    autoPlay
+                    muted
+                    loop
+                  />
+                  <div className="absolute bottom-10 left-0 w-full text-center px-12">
+                     <span className="bg-black/60 text-white px-4 py-2 rounded text-lg font-bold shadow-lg backdrop-blur-sm">
+                       {project.scenes[activeSceneIndex]?.text}
+                     </span>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="h-14 border-t border-gray-800 bg-[#111] flex items-center justify-center gap-6 px-4">
+            <button className="text-gray-400 hover:text-white transition-colors" onClick={() => setCurrentTime(0)}>
+              <SkipBack size={20} />
+            </button>
+            <button 
+              className="w-10 h-10 flex items-center justify-center bg-white text-black rounded-full hover:scale-105
